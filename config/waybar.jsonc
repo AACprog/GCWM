@@ -1,0 +1,49 @@
+{
+    "layer": "top",
+    "position": "top",
+    "height": 32,
+    "spacing": 8,
+    "modules-left": ["custom/launcher"],
+    "modules-center": ["clock"],
+    "modules-right": ["cpu", "memory", "pulseaudio", "network", "battery", "tray"],
+
+    "custom/launcher": {
+        "format": "Apps",
+        "on-click": "fuzzel",
+        "tooltip-format": "Open application launcher (Alt+Ctrl+Return)"
+    },
+    "clock": {
+        "format": "{:%a %d %b  %H:%M}",
+        "tooltip-format": "{:%A, %d %B %Y}"
+    },
+    "cpu": {
+        "format": "CPU {usage}%",
+        "interval": 2
+    },
+    "memory": {
+        "format": "RAM {percentage}%",
+        "interval": 5
+    },
+    "pulseaudio": {
+        "format": "VOL {volume}%",
+        "format-muted": "MUTED",
+        "tooltip-format": "{desc}"
+    },
+    "network": {
+        "format-wifi": "{essid}",
+        "format-ethernet": "Wired",
+        "format-disconnected": "Offline",
+        "tooltip-format": "{ifname}: {ipaddr}"
+    },
+    "battery": {
+        "format": "BAT {capacity}%",
+        "format-charging": "CHG {capacity}%",
+        "states": {
+            "warning": 25,
+            "critical": 10
+        }
+    },
+    "tray": {
+        "spacing": 8
+    }
+}

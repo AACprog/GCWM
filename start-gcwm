@@ -1,0 +1,63 @@
+#!/bin/sh
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+GCWM_COMMAND=${GCWM_COMMAND:-}
+if [ -z "$GCWM_COMMAND" ]; then
+    if [ -x "$SCRIPT_DIR/build/gcwm" ]; then
+        GCWM_COMMAND=$SCRIPT_DIR/build/gcwm
+    else
+        GCWM_COMMAND=gcwm
+    fi
+fi
+
+export XDG_CURRENT_DESKTOP=gcwm
+export XDG_SESSION_DESKTOP=gcwm
+export XDG_SESSION_TYPE=wayland
+export WLR_BACKENDS=${WLR_BACKENDS:-drm}
+
+if command -v systemd-detect-virt >/dev/null 2>&1; then
+    case $(systemd-detect-virt --vm 2>/dev/null) in
+        none|"")
+            ;;
+        kvm)
+            export WLR_RENDERER=pixman
+            export WLR_DRM_NO_ATOMIC=1
+            ;;
+        *)
+            export WLR_NO_HARDWARE_CURSORS=1
+            ;;
+    esac
+fi
+
+if [ -x /usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator ]; then
+    set -a
+    eval "$(/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator)"
+    set +a
+fi
+
+if [ -r /etc/gcwm/environment ]; then
+    set -a
+    . /etc/gcwm/environment
+    set +a
+fi
+
+if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/gcwm/environment" ]; then
+    set -a
+    . "${XDG_CONFIG_HOME:-$HOME/.config}/gcwm/environment"
+    set +a
+fi
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    echo "start-gcwm: XDG_RUNTIME_DIR must name an existing directory" >&2
+    exit 1
+fi
+
+if ! command -v "$GCWM_COMMAND" >/dev/null 2>&1; then
+    echo "start-gcwm: compositor not found: $GCWM_COMMAND" >&2
+    exit 1
+fi
+
+if command -v systemd-cat >/dev/null 2>&1; then
+    exec systemd-cat -t gcwm -- "$GCWM_COMMAND" "$@"
+fi
+exec "$GCWM_COMMAND" "$@"

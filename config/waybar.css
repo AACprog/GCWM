@@ -1,0 +1,50 @@
+* {
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+}
+
+window#waybar {
+    background: #090b0f;
+    color: #c0caf5;
+    border-bottom: 2px solid #292e42;
+}
+
+#custom-launcher,
+#clock,
+#cpu,
+#memory,
+#pulseaudio,
+#network,
+#battery,
+#tray {
+    padding: 0 10px;
+}
+
+#custom-launcher {
+    background: #7aa2f7;
+    color: #090b0f;
+    font-weight: bold;
+}
+
+#custom-launcher:hover {
+    background: #89ddff;
+}
+
+#battery.warning {
+    color: #e0af68;
+}
+
+#battery.critical,
+#pulseaudio.muted,
+#network.disconnected {
+    color: #f7768e;
+}
+
+tooltip {
+    background: #090b0f;
+    border: 1px solid #7aa2f7;
+    color: #c0caf5;
+}

@@ -1,0 +1,28 @@
+# Copy to ~/.config/gcwm/config and restart GCWM after editing.
+# Colors use #RRGGBB or #RRGGBBAA.
+
+terminal = ghostty
+launcher = fuzzel
+status_bar = waybar
+background_color = #090b0f
+accent_color = #7aa2f7
+inactive_border_color = #292e42
+border_width = 3
+gaps = 8
+master_ratio = 0.5
+
+# Modifiers: Alt, Shift, Ctrl, Super. Key names are XKB keysym names.
+hotkey_terminal = Alt+Return
+hotkey_launcher = Alt+Ctrl+Return
+hotkey_close = Alt+q
+hotkey_quit = Alt+e
+hotkey_focus_next = Alt+j
+hotkey_focus_previous = Alt+k
+hotkey_focus_left = Alt+Left
+hotkey_focus_right = Alt+Right
+hotkey_focus_up = Alt+Up
+hotkey_focus_down = Alt+Down
+hotkey_master_decrease = Alt+h
+hotkey_master_increase = Alt+l
+hotkey_promote = Alt+space
+hotkey_fullscreen = Alt+f
