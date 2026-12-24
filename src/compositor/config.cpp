@@ -135,20 +135,46 @@ Hotkey& hotkey_for_key(Config& config, std::string_view key) {
     if (key == "hotkey_focus_down") return config.hotkeys.focus_down;
     if (key == "hotkey_master_decrease") return config.hotkeys.master_decrease;
     if (key == "hotkey_master_increase") return config.hotkeys.master_increase;
+    if (key == "hotkey_swap_previous") return config.hotkeys.swap_previous;
+    if (key == "hotkey_swap_next") return config.hotkeys.swap_next;
+    if (key == "hotkey_height_decrease") return config.hotkeys.height_decrease;
+    if (key == "hotkey_height_increase") return config.hotkeys.height_increase;
+    if (key == "hotkey_width_decrease") return config.hotkeys.width_decrease;
+    if (key == "hotkey_width_increase") return config.hotkeys.width_increase;
     if (key == "hotkey_promote") return config.hotkeys.promote;
+    if (key == "hotkey_float") return config.hotkeys.floating;
     if (key == "hotkey_fullscreen") return config.hotkeys.fullscreen;
+    constexpr std::string_view workspace_prefix = "hotkey_workspace_";
+    constexpr std::string_view move_prefix = "hotkey_move_to_workspace_";
+    if (key.starts_with(workspace_prefix)) {
+        const int workspace = parse_integer(key.substr(workspace_prefix.size()),
+            1, workspace_count);
+        return config.hotkeys.workspaces[static_cast<std::size_t>(workspace - 1)];
+    }
+    if (key.starts_with(move_prefix)) {
+        const int workspace = parse_integer(key.substr(move_prefix.size()),
+            1, workspace_count);
+        return config.hotkeys.move_to_workspace[static_cast<std::size_t>(workspace - 1)];
+    }
     throw std::invalid_argument("unknown hotkey setting");
 }
 
 void validate_unique_hotkeys(const Config& config) {
-    const std::array hotkeys = {
+    std::vector<Hotkey> hotkeys = {
         config.hotkeys.terminal, config.hotkeys.launcher, config.hotkeys.close, config.hotkeys.quit,
         config.hotkeys.focus_next, config.hotkeys.focus_previous,
         config.hotkeys.focus_left, config.hotkeys.focus_right,
         config.hotkeys.focus_up, config.hotkeys.focus_down,
         config.hotkeys.master_decrease, config.hotkeys.master_increase,
-        config.hotkeys.promote, config.hotkeys.fullscreen,
+        config.hotkeys.swap_previous, config.hotkeys.swap_next,
+        config.hotkeys.height_decrease, config.hotkeys.height_increase,
+        config.hotkeys.width_decrease, config.hotkeys.width_increase,
+        config.hotkeys.promote, config.hotkeys.floating, config.hotkeys.fullscreen,
     };
+    hotkeys.insert(hotkeys.end(), config.hotkeys.workspaces.begin(),
+        config.hotkeys.workspaces.end());
+    hotkeys.insert(hotkeys.end(), config.hotkeys.move_to_workspace.begin(),
+        config.hotkeys.move_to_workspace.end());
     for (std::size_t first = 0; first < hotkeys.size(); ++first) {
         for (std::size_t second = first + 1; second < hotkeys.size(); ++second) {
             if (hotkeys[first].modifiers == hotkeys[second].modifiers &&
@@ -182,8 +208,20 @@ Config::Config()
     hotkeys.focus_down = {WLR_MODIFIER_ALT, XKB_KEY_Down};
     hotkeys.master_decrease = {WLR_MODIFIER_ALT, XKB_KEY_h};
     hotkeys.master_increase = {WLR_MODIFIER_ALT, XKB_KEY_l};
+    hotkeys.swap_previous = {WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT, XKB_KEY_k};
+    hotkeys.swap_next = {WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT, XKB_KEY_j};
+    hotkeys.height_decrease = {WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL, XKB_KEY_k};
+    hotkeys.height_increase = {WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL, XKB_KEY_j};
+    hotkeys.width_decrease = {WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL, XKB_KEY_h};
+    hotkeys.width_increase = {WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL, XKB_KEY_l};
     hotkeys.promote = {WLR_MODIFIER_ALT, XKB_KEY_space};
+    hotkeys.floating = {WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT, XKB_KEY_space};
     hotkeys.fullscreen = {WLR_MODIFIER_ALT, XKB_KEY_f};
+    for (std::size_t index = 0; index < hotkeys.workspaces.size(); ++index) {
+        const auto symbol = static_cast<xkb_keysym_t>(XKB_KEY_1 + static_cast<int>(index));
+        hotkeys.workspaces[index] = {WLR_MODIFIER_ALT, symbol};
+        hotkeys.move_to_workspace[index] = {WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT, symbol};
+    }
 }
 
 std::filesystem::path default_config_path() {

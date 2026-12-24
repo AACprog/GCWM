@@ -25,8 +25,14 @@ func (s Server) Routes() http.Handler {
 		writeJSON(response, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/compositor/status", s.compositorStatus)
+	mux.HandleFunc("POST /v1/workspaces/switch", s.switchWorkspace)
+	mux.HandleFunc("POST /v1/windows/workspace", s.moveWindowToWorkspace)
 	mux.HandleFunc("POST /v1/windows/resize", s.resizeWindow)
+	mux.HandleFunc("POST /v1/windows/resize-by", s.resizeWindowBy)
+	mux.HandleFunc("POST /v1/windows/float", s.floatWindow)
 	mux.HandleFunc("POST /v1/windows/tile", s.tileWindow)
+	mux.HandleFunc("POST /v1/windows/swap", s.swapWindow)
+	mux.HandleFunc("POST /v1/windows/stack/resize", s.resizeStack)
 	mux.HandleFunc("POST /v1/apps", s.launchApp)
 	mux.HandleFunc("GET /v1/system", s.systemInfo)
 	mux.HandleFunc("POST /v1/power", s.powerAction)
@@ -40,6 +46,48 @@ func (s Server) compositorStatus(response http.ResponseWriter, request *http.Req
 		return
 	}
 	writeJSON(response, http.StatusOK, map[string]string{"status": status})
+}
+
+func (s Server) switchWorkspace(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Workspace int `json:"workspace"`
+	}
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if body.Workspace < 1 || body.Workspace > 9 {
+		writeError(response, http.StatusBadRequest, fmt.Errorf("workspace must be between 1 and 9"))
+		return
+	}
+	if err := s.Windows.SwitchWorkspace(request.Context(), body.Workspace); err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]any{
+		"status": "ok", "workspace": body.Workspace,
+	})
+}
+
+func (s Server) moveWindowToWorkspace(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Workspace int `json:"workspace"`
+	}
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if body.Workspace < 1 || body.Workspace > 9 {
+		writeError(response, http.StatusBadRequest, fmt.Errorf("workspace must be between 1 and 9"))
+		return
+	}
+	if err := s.Windows.MoveFocusedToWorkspace(request.Context(), body.Workspace); err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]any{
+		"status": "ok", "workspace": body.Workspace,
+	})
 }
 
 func (s Server) resizeWindow(response http.ResponseWriter, request *http.Request) {
@@ -65,12 +113,89 @@ func (s Server) resizeWindow(response http.ResponseWriter, request *http.Request
 	})
 }
 
+func (s Server) resizeWindowBy(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		DeltaWidth  int `json:"delta_width"`
+		DeltaHeight int `json:"delta_height"`
+	}
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if body.DeltaWidth < -16384 || body.DeltaWidth > 16384 ||
+		body.DeltaHeight < -16384 || body.DeltaHeight > 16384 {
+		writeError(response, http.StatusBadRequest,
+			fmt.Errorf("width and height deltas must be between -16384 and 16384"))
+		return
+	}
+	if err := s.Windows.ResizeFocusedBy(request.Context(), body.DeltaWidth, body.DeltaHeight); err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]any{
+		"status": "ok", "delta_width": body.DeltaWidth, "delta_height": body.DeltaHeight,
+		"floating": true,
+	})
+}
+
+func (s Server) floatWindow(response http.ResponseWriter, request *http.Request) {
+	if err := s.Windows.FloatFocused(request.Context()); err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 func (s Server) tileWindow(response http.ResponseWriter, request *http.Request) {
 	if err := s.Windows.TileFocused(request.Context()); err != nil {
 		writeError(response, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"status": "ok", "floating": false})
+}
+
+func (s Server) swapWindow(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Direction string `json:"direction"`
+	}
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if body.Direction != "next" && body.Direction != "previous" {
+		writeError(response, http.StatusBadRequest,
+			fmt.Errorf("direction must be next or previous"))
+		return
+	}
+	if err := s.Windows.SwapFocused(request.Context(), body.Direction); err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]string{
+		"status": "ok", "direction": body.Direction,
+	})
+}
+
+func (s Server) resizeStack(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Direction string `json:"direction"`
+	}
+	if err := decodeJSON(response, request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if body.Direction != "increase" && body.Direction != "decrease" {
+		writeError(response, http.StatusBadRequest,
+			fmt.Errorf("direction must be increase or decrease"))
+		return
+	}
+	if err := s.Windows.ResizeStack(request.Context(), body.Direction); err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]string{
+		"status": "ok", "direction": body.Direction,
+	})
 }
 
 func (s Server) launchApp(response http.ResponseWriter, request *http.Request) {

@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <sstream>
 #include <utility>
 
+#include <linux/input-event-codes.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -17,6 +19,12 @@ namespace gcwm {
 namespace {
 constexpr double minimum_master_ratio = 0.2;
 constexpr double maximum_master_ratio = 0.8;
+constexpr double minimum_stack_weight = 0.2;
+constexpr double maximum_stack_weight = 5.0;
+constexpr double stack_resize_step = 0.1;
+constexpr int floating_resize_step = 50;
+constexpr int minimum_window_size = 1;
+constexpr int maximum_window_size = 16384;
 }
 
 Output::Output(Server& owner, wlr_output& wlr_output)
@@ -242,6 +250,7 @@ void Server::set_terminal(std::string terminal) {
 }
 
 void Server::shutdown() {
+    end_interactive();
     ipc_.stop();
     remove_listener(new_output_);
     remove_listener(new_input_);
@@ -373,10 +382,21 @@ void Server::on_output_destroy(Output& output) {
             break;
         }
     }
+    const bool focus_removed = focused_ != nullptr && focused_->output == &output;
+    if (fullscreen_ != nullptr && fullscreen_->output == &output) {
+        set_fullscreen(*fullscreen_, false);
+    }
     for (const auto& toplevel : toplevels_) {
         if (toplevel->output == &output) {
             toplevel->output = replacement;
+            if (grabbed_ == toplevel.get()) {
+                end_interactive();
+            }
         }
+    }
+    if (focus_removed && focused_ != nullptr && (replacement == nullptr ||
+            focused_->workspace != replacement->workspace)) {
+        focus_toplevel(nullptr);
     }
     std::vector<wlr_layer_surface_v1*> orphaned_layers;
     for (const auto& layer_surface : layer_surfaces_) {
@@ -490,13 +510,49 @@ bool Server::handle_keybinding(Keyboard& keyboard, xkb_keysym_t symbol,
         adjust_master(-0.05);
     } else if (matches(config_.hotkeys.master_increase)) {
         adjust_master(0.05);
+    } else if (matches(config_.hotkeys.swap_previous)) {
+        swap_focused(-1);
+    } else if (matches(config_.hotkeys.swap_next)) {
+        swap_focused(1);
+    } else if (matches(config_.hotkeys.height_decrease)) {
+        if (focused_ != nullptr && focused_->floating) {
+            resize_focused_by(0, -floating_resize_step);
+        } else {
+            adjust_stack(-stack_resize_step);
+        }
+    } else if (matches(config_.hotkeys.height_increase)) {
+        if (focused_ != nullptr && focused_->floating) {
+            resize_focused_by(0, floating_resize_step);
+        } else {
+            adjust_stack(stack_resize_step);
+        }
+    } else if (matches(config_.hotkeys.width_decrease)) {
+        if (focused_ != nullptr && focused_->floating) {
+            resize_focused_by(-floating_resize_step, 0);
+        }
+    } else if (matches(config_.hotkeys.width_increase)) {
+        if (focused_ != nullptr && focused_->floating) {
+            resize_focused_by(floating_resize_step, 0);
+        }
     } else if (matches(config_.hotkeys.promote)) {
         promote_focused();
+    } else if (matches(config_.hotkeys.floating)) {
+        toggle_floating();
     } else if (matches(config_.hotkeys.fullscreen)) {
         if (focused_ != nullptr) {
             set_fullscreen(*focused_, !focused_->fullscreen);
         }
     } else {
+        for (std::size_t index = 0; index < config_.hotkeys.workspaces.size(); ++index) {
+            if (matches(config_.hotkeys.workspaces[index])) {
+                switch_workspace(static_cast<int>(index + 1));
+                return true;
+            }
+            if (matches(config_.hotkeys.move_to_workspace[index])) {
+                move_focused_to_workspace(static_cast<int>(index + 1));
+                return true;
+            }
+        }
         (void)keyboard;
         return false;
     }
@@ -504,6 +560,10 @@ bool Server::handle_keybinding(Keyboard& keyboard, xkb_keysym_t symbol,
 }
 
 void Server::process_cursor_motion(std::uint32_t time_msec) {
+    if (cursor_mode_ != CursorMode::passthrough) {
+        process_interactive_motion();
+        return;
+    }
     double surface_x = 0.0;
     double surface_y = 0.0;
     wlr_surface* surface = nullptr;
@@ -559,8 +619,12 @@ Output* Server::output_for_focus() {
 
 std::vector<Toplevel*> Server::mapped_windows(Output* output) const {
     std::vector<Toplevel*> windows;
+    if (output == nullptr) {
+        return windows;
+    }
     for (const auto& toplevel : toplevels_) {
-        if (toplevel->mapped && toplevel->output == output) {
+        if (toplevel->mapped && toplevel->output == output &&
+            toplevel->workspace == output->workspace) {
             windows.push_back(toplevel.get());
         }
     }
@@ -568,7 +632,8 @@ std::vector<Toplevel*> Server::mapped_windows(Output* output) const {
 }
 
 void Server::focus_toplevel(Toplevel* toplevel) {
-    if (toplevel != nullptr && !toplevel->mapped) {
+    if (toplevel != nullptr && (!toplevel->mapped || toplevel->output == nullptr ||
+            toplevel->workspace != toplevel->output->workspace)) {
         return;
     }
     if (focused_layer_ != nullptr) {
@@ -648,7 +713,8 @@ void Server::focus_direction(FocusDirection direction) {
     Toplevel* best = nullptr;
     long long best_score = 0;
     for (const auto& toplevel : toplevels_) {
-        if (toplevel.get() == focused_ || !toplevel->mapped || toplevel->output == nullptr) {
+        if (toplevel.get() == focused_ || !toplevel->mapped || toplevel->output == nullptr ||
+            toplevel->workspace != toplevel->output->workspace) {
             continue;
         }
         const auto [candidate_x, candidate_y] = center(*toplevel);
@@ -680,6 +746,43 @@ void Server::close_focused() {
     }
 }
 
+void Server::switch_workspace(int workspace) {
+    Output* output = output_for_focus();
+    if (output == nullptr || workspace < 1 || workspace > workspace_count ||
+        output->workspace == workspace) {
+        return;
+    }
+    end_interactive();
+    if (fullscreen_ != nullptr && fullscreen_->output == output) {
+        set_fullscreen(*fullscreen_, false);
+    }
+    output->workspace = workspace;
+    arrange_all();
+    process_cursor_motion(0);
+    const auto windows = mapped_windows(output);
+    focus_toplevel(windows.empty() ? nullptr : windows.front());
+}
+
+void Server::move_focused_to_workspace(int workspace) {
+    if (focused_ == nullptr || !focused_->mapped || focused_->output == nullptr ||
+        workspace < 1 || workspace > workspace_count ||
+        focused_->workspace == workspace) {
+        return;
+    }
+    Toplevel* moved = focused_;
+    Output* output = moved->output;
+    end_interactive();
+    if (moved->fullscreen) {
+        set_fullscreen(*moved, false);
+    }
+    focus_toplevel(nullptr);
+    moved->workspace = workspace;
+    arrange_all();
+    process_cursor_motion(0);
+    const auto windows = mapped_windows(output);
+    focus_toplevel(windows.empty() ? nullptr : windows.front());
+}
+
 void Server::promote_focused() {
     if (focused_ == nullptr || focused_->output == nullptr || focused_->floating) {
         return;
@@ -704,6 +807,38 @@ void Server::promote_focused() {
     }
 }
 
+void Server::swap_focused(int direction) {
+    if (focused_ == nullptr || focused_->output == nullptr || focused_->floating ||
+        fullscreen_ != nullptr || direction == 0) {
+        return;
+    }
+    std::vector<Toplevel*> windows;
+    for (Toplevel* window : mapped_windows(focused_->output)) {
+        if (!window->floating) {
+            windows.push_back(window);
+        }
+    }
+    const auto current = std::find(windows.begin(), windows.end(), focused_);
+    if (current == windows.end()) {
+        return;
+    }
+    const auto index = std::distance(windows.begin(), current);
+    const auto target_index = index + direction;
+    if (target_index < 0 || target_index >= static_cast<std::ptrdiff_t>(windows.size())) {
+        return;
+    }
+    const auto first = std::find_if(toplevels_.begin(), toplevels_.end(),
+        [current](const auto& item) { return item.get() == *current; });
+    const auto target = std::find_if(toplevels_.begin(), toplevels_.end(),
+        [&windows, target_index](const auto& item) {
+            return item.get() == windows[static_cast<std::size_t>(target_index)];
+        });
+    if (first != toplevels_.end() && target != toplevels_.end()) {
+        std::iter_swap(first, target);
+        arrange_output(*focused_->output);
+    }
+}
+
 void Server::adjust_master(double delta) {
     Output* output = output_for_focus();
     if (output == nullptr) {
@@ -714,8 +849,30 @@ void Server::adjust_master(double delta) {
     arrange_output(*output);
 }
 
+void Server::adjust_stack(double delta) {
+    if (focused_ == nullptr || focused_->output == nullptr || focused_->floating ||
+        fullscreen_ != nullptr) {
+        return;
+    }
+    std::vector<Toplevel*> windows;
+    for (Toplevel* window : mapped_windows(focused_->output)) {
+        if (!window->floating) {
+            windows.push_back(window);
+        }
+    }
+    const auto current = std::find(windows.begin(), windows.end(), focused_);
+    if (current == windows.begin() || current == windows.end() || windows.size() < 3) {
+        return;
+    }
+    focused_->stack_weight = std::clamp(focused_->stack_weight + delta,
+        minimum_stack_weight, maximum_stack_weight);
+    arrange_output(*focused_->output);
+}
+
 void Server::set_fullscreen(Toplevel& toplevel, bool enabled) {
-    if (!toplevel.mapped || toplevel.fullscreen == enabled) {
+    if (!toplevel.mapped || toplevel.fullscreen == enabled ||
+        (enabled && (toplevel.output == nullptr ||
+            toplevel.workspace != toplevel.output->workspace))) {
         return;
     }
     if (enabled && fullscreen_ != nullptr && fullscreen_ != &toplevel) {
@@ -731,13 +888,62 @@ void Server::set_fullscreen(Toplevel& toplevel, bool enabled) {
     arrange_all();
 }
 
+void Server::make_floating(Toplevel& toplevel, bool centered) {
+    if (!toplevel.mapped || toplevel.output == nullptr) {
+        return;
+    }
+    if (toplevel.fullscreen) {
+        set_fullscreen(toplevel, false);
+    }
+    if (!toplevel.floating) {
+        const wlr_box& geometry = toplevel.toplevel->base->geometry;
+        toplevel.floating_width = std::clamp(geometry.width,
+            minimum_window_size, maximum_window_size);
+        toplevel.floating_height = std::clamp(geometry.height,
+            minimum_window_size, maximum_window_size);
+        toplevel.floating_x = toplevel.layout_x;
+        toplevel.floating_y = toplevel.layout_y;
+        toplevel.floating_positioned = toplevel.positioned;
+        toplevel.floating = true;
+        wlr_xdg_toplevel_set_tiled(toplevel.toplevel, 0);
+    }
+    if (centered) {
+        toplevel.floating_positioned = false;
+    }
+    focus_toplevel(&toplevel);
+}
+
+void Server::toggle_floating() {
+    if (focused_ == nullptr || !focused_->mapped || focused_->output == nullptr) {
+        return;
+    }
+    if (focused_->floating) {
+        tile_focused();
+        return;
+    }
+    make_floating(*focused_, false);
+    arrange_all();
+}
+
 void Server::resize_focused(int width, int height) {
     if (focused_ == nullptr || !focused_->mapped || focused_->output == nullptr) {
         return;
     }
-    focused_->floating = true;
+    make_floating(*focused_, true);
     focused_->floating_width = width;
     focused_->floating_height = height;
+    arrange_all();
+}
+
+void Server::resize_focused_by(int delta_width, int delta_height) {
+    if (focused_ == nullptr || !focused_->mapped || focused_->output == nullptr) {
+        return;
+    }
+    make_floating(*focused_, false);
+    focused_->floating_width = std::clamp(focused_->floating_width + delta_width,
+        minimum_window_size, maximum_window_size);
+    focused_->floating_height = std::clamp(focused_->floating_height + delta_height,
+        minimum_window_size, maximum_window_size);
     arrange_all();
 }
 
@@ -745,8 +951,156 @@ void Server::tile_focused() {
     if (focused_ == nullptr || !focused_->floating) {
         return;
     }
+    if (grabbed_ == focused_) {
+        end_interactive();
+    }
     focused_->floating = false;
+    wlr_xdg_toplevel_set_tiled(focused_->toplevel,
+        WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
     arrange_all();
+}
+
+void Server::begin_interactive_move(Toplevel& toplevel, bool client_request) {
+    if (!toplevel.mapped || toplevel.output == nullptr || toplevel.fullscreen ||
+        toplevel.workspace != toplevel.output->workspace) {
+        return;
+    }
+    make_floating(toplevel, false);
+    cursor_mode_ = CursorMode::move;
+    grabbed_ = &toplevel;
+    resize_edges_ = 0;
+    grab_from_client_ = client_request;
+    grab_cursor_x_ = cursor_->x;
+    grab_cursor_y_ = cursor_->y;
+    grab_x_ = toplevel.floating_x;
+    grab_y_ = toplevel.floating_y;
+    grab_width_ = toplevel.floating_width;
+    grab_height_ = toplevel.floating_height;
+    wlr_cursor_set_xcursor(cursor_, cursor_manager_, "move");
+    arrange_all();
+}
+
+void Server::begin_interactive_resize(Toplevel& toplevel, std::uint32_t edges,
+        bool client_request) {
+    if (!toplevel.mapped || toplevel.output == nullptr || toplevel.fullscreen ||
+        toplevel.workspace != toplevel.output->workspace) {
+        return;
+    }
+    make_floating(toplevel, false);
+    cursor_mode_ = CursorMode::resize;
+    grabbed_ = &toplevel;
+    resize_edges_ = edges;
+    grab_from_client_ = client_request;
+    grab_cursor_x_ = cursor_->x;
+    grab_cursor_y_ = cursor_->y;
+    grab_x_ = toplevel.floating_x;
+    grab_y_ = toplevel.floating_y;
+    grab_width_ = toplevel.floating_width;
+    grab_height_ = toplevel.floating_height;
+
+    const bool top = (edges & WLR_EDGE_TOP) != 0;
+    const bool bottom = (edges & WLR_EDGE_BOTTOM) != 0;
+    const bool left = (edges & WLR_EDGE_LEFT) != 0;
+    const bool right = (edges & WLR_EDGE_RIGHT) != 0;
+    const char* cursor_name = right ? bottom ? "se-resize" : top ? "ne-resize" : "e-resize" :
+        left ? bottom ? "sw-resize" : top ? "nw-resize" : "w-resize" :
+        bottom ? "s-resize" : top ? "n-resize" : "default";
+    wlr_cursor_set_xcursor(cursor_, cursor_manager_, cursor_name);
+    arrange_all();
+}
+
+void Server::begin_interactive_stack_resize(Toplevel& toplevel) {
+    if (!toplevel.mapped || toplevel.output == nullptr || toplevel.floating ||
+        fullscreen_ != nullptr) {
+        return;
+    }
+    std::vector<Toplevel*> windows;
+    for (Toplevel* window : mapped_windows(toplevel.output)) {
+        if (!window->floating) {
+            windows.push_back(window);
+        }
+    }
+    const auto current = std::find(windows.begin(), windows.end(), &toplevel);
+    if (current == windows.begin() || current == windows.end() || windows.size() < 3) {
+        return;
+    }
+
+    double total_weight = 0.0;
+    int available_height = 0;
+    for (std::size_t index = 1; index < windows.size(); ++index) {
+        total_weight += windows[index]->stack_weight;
+        available_height += std::max(1,
+            windows[index]->toplevel->base->geometry.height + 2 * config_.border_width);
+    }
+    if (available_height <= 0) {
+        return;
+    }
+    focus_toplevel(&toplevel);
+    cursor_mode_ = CursorMode::stack_resize;
+    grabbed_ = &toplevel;
+    resize_edges_ = 0;
+    grab_from_client_ = false;
+    grab_stack_weight_ = toplevel.stack_weight;
+    grab_stack_total_weight_ = total_weight;
+    grab_stack_available_height_ = available_height;
+    grab_cursor_x_ = cursor_->x;
+    grab_cursor_y_ = cursor_->y;
+    wlr_cursor_set_xcursor(cursor_, cursor_manager_, "s-resize");
+}
+
+void Server::process_interactive_motion() {
+    if (grabbed_ == nullptr || !grabbed_->mapped || grabbed_->output == nullptr) {
+        end_interactive();
+        return;
+    }
+    const int delta_x = static_cast<int>(std::lround(cursor_->x - grab_cursor_x_));
+    const int delta_y = static_cast<int>(std::lround(cursor_->y - grab_cursor_y_));
+    if (cursor_mode_ == CursorMode::move) {
+        grabbed_->floating_x = grab_x_ + delta_x;
+        grabbed_->floating_y = grab_y_ + delta_y;
+        grabbed_->floating_positioned = true;
+    } else if (cursor_mode_ == CursorMode::resize) {
+        int width = grab_width_;
+        int height = grab_height_;
+        if ((resize_edges_ & WLR_EDGE_RIGHT) != 0) {
+            width += delta_x;
+        } else if ((resize_edges_ & WLR_EDGE_LEFT) != 0) {
+            width -= delta_x;
+        }
+        if ((resize_edges_ & WLR_EDGE_BOTTOM) != 0) {
+            height += delta_y;
+        } else if ((resize_edges_ & WLR_EDGE_TOP) != 0) {
+            height -= delta_y;
+        }
+        width = std::clamp(width, minimum_window_size, maximum_window_size);
+        height = std::clamp(height, minimum_window_size, maximum_window_size);
+        grabbed_->floating_width = width;
+        grabbed_->floating_height = height;
+        grabbed_->floating_x = (resize_edges_ & WLR_EDGE_LEFT) != 0 ?
+            grab_x_ + grab_width_ - width : grab_x_;
+        grabbed_->floating_y = (resize_edges_ & WLR_EDGE_TOP) != 0 ?
+            grab_y_ + grab_height_ - height : grab_y_;
+        grabbed_->floating_positioned = true;
+    } else if (cursor_mode_ == CursorMode::stack_resize) {
+        const double weight_delta = delta_y * grab_stack_total_weight_ /
+            grab_stack_available_height_;
+        grabbed_->stack_weight = std::clamp(grab_stack_weight_ + weight_delta,
+            minimum_stack_weight, maximum_stack_weight);
+    }
+    arrange_output(*grabbed_->output);
+}
+
+void Server::end_interactive() {
+    cursor_mode_ = CursorMode::passthrough;
+    grabbed_ = nullptr;
+    resize_edges_ = 0;
+    grab_from_client_ = false;
+    grab_stack_weight_ = 0.0;
+    grab_stack_total_weight_ = 0.0;
+    grab_stack_available_height_ = 0;
+    if (cursor_ != nullptr && cursor_manager_ != nullptr) {
+        wlr_cursor_set_xcursor(cursor_, cursor_manager_, "default");
+    }
 }
 
 void Server::position_toplevel(Toplevel& toplevel, int x, int y) {
@@ -861,12 +1215,15 @@ void Server::arrange_output(Output& output) {
             continue;
         }
         wlr_scene_node_set_enabled(&window->scene_tree->node, true);
-        const int border = config_.border_width;
-        const int decorated_width = window->floating_width + 2 * border;
-        const int decorated_height = window->floating_height + 2 * border;
-        configure(*window,
-            box.x + (box.width - decorated_width) / 2 + border,
-            box.y + (box.height - decorated_height) / 2 + border,
+        if (!window->floating_positioned) {
+            const int border = config_.border_width;
+            const int decorated_width = window->floating_width + 2 * border;
+            const int decorated_height = window->floating_height + 2 * border;
+            window->floating_x = box.x + (box.width - decorated_width) / 2 + border;
+            window->floating_y = box.y + (box.height - decorated_height) / 2 + border;
+            window->floating_positioned = true;
+        }
+        configure(*window, window->floating_x, window->floating_y,
             window->floating_width, window->floating_height, false);
     }
 
@@ -892,17 +1249,29 @@ void Server::arrange_output(Output& output) {
     configure(master, box.x + gap, box.y + gap, master_width, total_height, true);
 
     const int stack_x = box.x + 2 * gap + master_width;
+    const int stack_bottom = box.y + gap + total_height;
+    double remaining_weight = 0.0;
+    for (std::size_t index = 1; index < windows.size(); ++index) {
+        remaining_weight += windows[index]->stack_weight;
+    }
     int y = box.y + gap;
     for (std::size_t index = 1; index < windows.size(); ++index) {
         Toplevel& window = *windows[index];
         const std::size_t remaining = windows.size() - index;
         const int remaining_gaps = static_cast<int>(remaining - 1) * gap;
-        const int height = std::max(1,
-            (box.y + gap + total_height - y - remaining_gaps) /
-            static_cast<int>(remaining));
+        const int available_height = std::max(static_cast<int>(remaining),
+            stack_bottom - y - remaining_gaps);
+        int height = available_height;
+        if (remaining > 1) {
+            const int maximum_height = available_height - static_cast<int>(remaining) + 1;
+            height = std::clamp(static_cast<int>(
+                    available_height * window.stack_weight / remaining_weight),
+                1, maximum_height);
+        }
         wlr_scene_node_set_enabled(&window.scene_tree->node, true);
         configure(window, stack_x, y, stack_width, height, true);
         y += height + gap;
+        remaining_weight -= window.stack_weight;
     }
 }
 
@@ -912,7 +1281,8 @@ void Server::arrange_all() {
         arrange_output(*output);
     }
     for (const auto& toplevel : toplevels_) {
-        if (toplevel->mapped && toplevel->output == nullptr) {
+        if (toplevel->mapped && (toplevel->output == nullptr ||
+                toplevel->workspace != toplevel->output->workspace)) {
             wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
         }
     }
@@ -958,10 +1328,37 @@ std::string Server::execute_command(std::string_view command) {
         std::string title = focused_ != nullptr && focused_->toplevel->title != nullptr ?
             focused_->toplevel->title : "";
         std::replace(title.begin(), title.end(), '\n', ' ');
+        Output* status_output = output_for_focus();
+        const int workspace = status_output != nullptr ? status_output->workspace : 0;
         return "ok outputs=" + std::to_string(outputs_.size()) +
-            " windows=" + std::to_string(mapped) + " focused=" + title;
+            " windows=" + std::to_string(mapped) + " workspace=" +
+            std::to_string(workspace) + " focused=" + title;
     }
-    if (command.starts_with("resize ")) {
+    if (command.starts_with("workspace ")) {
+        std::istringstream arguments{std::string(command.substr(10))};
+        int workspace = 0;
+        std::string extra;
+        if (!(arguments >> workspace) || arguments >> extra ||
+            workspace < 1 || workspace > workspace_count) {
+            return "error usage: workspace NUMBER (1-9)";
+        }
+        if (outputs_.empty()) {
+            return "error no output";
+        }
+        switch_workspace(workspace);
+    } else if (command.starts_with("move-to-workspace ")) {
+        std::istringstream arguments{std::string(command.substr(18))};
+        int workspace = 0;
+        std::string extra;
+        if (!(arguments >> workspace) || arguments >> extra ||
+            workspace < 1 || workspace > workspace_count) {
+            return "error usage: move-to-workspace NUMBER (1-9)";
+        }
+        if (focused_ == nullptr || !focused_->mapped || focused_->output == nullptr) {
+            return "error no focused window";
+        }
+        move_focused_to_workspace(workspace);
+    } else if (command.starts_with("resize ")) {
         std::istringstream arguments{std::string(command.substr(7))};
         int width = 0;
         int height = 0;
@@ -974,6 +1371,22 @@ std::string Server::execute_command(std::string_view command) {
             return "error no focused window";
         }
         resize_focused(width, height);
+    } else if (command.starts_with("resize-by ")) {
+        std::istringstream arguments{std::string(command.substr(10))};
+        int delta_width = 0;
+        int delta_height = 0;
+        std::string extra;
+        if (!(arguments >> delta_width >> delta_height) || arguments >> extra ||
+            delta_width < -maximum_window_size || delta_width > maximum_window_size ||
+            delta_height < -maximum_window_size || delta_height > maximum_window_size) {
+            return "error usage: resize-by DELTA_WIDTH DELTA_HEIGHT (-16384-16384)";
+        }
+        if (focused_ == nullptr || !focused_->mapped || focused_->output == nullptr) {
+            return "error no focused window";
+        }
+        resize_focused_by(delta_width, delta_height);
+    } else if (command == "float") {
+        toggle_floating();
     } else if (command == "tile") {
         tile_focused();
     } else if (command == "launcher") {
@@ -992,6 +1405,14 @@ std::string Server::execute_command(std::string_view command) {
         focus_direction(FocusDirection::down);
     } else if (command == "promote") {
         promote_focused();
+    } else if (command == "swap-next") {
+        swap_focused(1);
+    } else if (command == "swap-prev") {
+        swap_focused(-1);
+    } else if (command == "stack-increase") {
+        adjust_stack(stack_resize_step);
+    } else if (command == "stack-decrease") {
+        adjust_stack(-stack_resize_step);
     } else if (command == "close") {
         close_focused();
     } else if (command == "fullscreen") {
@@ -1005,9 +1426,11 @@ std::string Server::execute_command(std::string_view command) {
     } else if (command == "quit") {
         wl_display_terminate(display_);
     } else if (command == "help") {
-        return "ok status resize tile launcher focus-next focus-prev focus-left focus-right "
+        return "ok status workspace move-to-workspace resize resize-by float tile swap-next "
+            "swap-prev stack-increase stack-decrease launcher focus-next focus-prev "
+            "focus-left focus-right "
             "focus-up focus-down promote close fullscreen master-increase "
-            "master-decrease quit";
+            "master-decrease quit help";
     } else {
         return "error unknown command";
     }
@@ -1063,6 +1486,9 @@ void Server::set_server_decoration(Toplevel& toplevel) {
 void Server::on_toplevel_map(Toplevel& toplevel) {
     toplevel.mapped = true;
     toplevel.output = output_at_cursor();
+    if (toplevel.workspace == 0) {
+        toplevel.workspace = toplevel.output != nullptr ? toplevel.output->workspace : 1;
+    }
     if (fullscreen_ == nullptr) {
         focus_toplevel(&toplevel);
     }
@@ -1070,6 +1496,9 @@ void Server::on_toplevel_map(Toplevel& toplevel) {
 }
 
 void Server::on_toplevel_unmap(Toplevel& toplevel) {
+    if (grabbed_ == &toplevel) {
+        end_interactive();
+    }
     toplevel.mapped = false;
     wlr_scene_node_set_enabled(&toplevel.scene_tree->node, false);
     if (fullscreen_ == &toplevel) {
@@ -1088,6 +1517,9 @@ void Server::on_toplevel_unmap(Toplevel& toplevel) {
 }
 
 void Server::on_toplevel_destroy(Toplevel& toplevel) {
+    if (grabbed_ == &toplevel) {
+        end_interactive();
+    }
     Output* output = toplevel.output;
     const bool was_focused = focused_ == &toplevel;
     if (fullscreen_ == &toplevel) {
@@ -1297,12 +1729,22 @@ void Server::keyboard_key(wl_listener* listener, void* data) {
         keycode, &symbols);
     const std::uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard.keyboard);
     bool handled = false;
-    if (event.state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+    const auto handle_symbols = [&keyboard, modifiers](const xkb_keysym_t* keysyms, int count) {
         for (int index = 0; index < count; ++index) {
-            if (keyboard.server.handle_keybinding(keyboard, symbols[index], modifiers)) {
-                handled = true;
-                break;
+            if (keyboard.server.handle_keybinding(keyboard, keysyms[index], modifiers)) {
+                return true;
             }
+        }
+        return false;
+    };
+    if (event.state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+        handled = handle_symbols(symbols, count);
+        if (!handled && (modifiers & WLR_MODIFIER_SHIFT) != 0) {
+            const xkb_layout_index_t layout = xkb_state_key_get_layout(
+                keyboard.keyboard->xkb_state, keycode);
+            const int unshifted_count = xkb_keymap_key_get_syms_by_level(
+                keyboard.keyboard->keymap, keycode, layout, 0, &symbols);
+            handled = handle_symbols(symbols, unshifted_count);
         }
     }
     if (!handled) {
@@ -1344,18 +1786,50 @@ void Server::cursor_button(wl_listener* listener, void* data) {
     Server* container = wl_container_of(listener, container, cursor_button_);
     auto& self = *container;
     const auto& event = *static_cast<wlr_pointer_button_event*>(data);
-    wlr_seat_pointer_notify_button(self.seat_, event.time_msec, event.button,
-        event.state);
+    if (self.cursor_mode_ != CursorMode::passthrough) {
+        if (event.state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            if (self.grab_from_client_) {
+                wlr_seat_pointer_notify_button(self.seat_, event.time_msec, event.button,
+                    event.state);
+            }
+            self.end_interactive();
+        }
+        return;
+    }
     if (event.state == WL_POINTER_BUTTON_STATE_PRESSED) {
         double surface_x = 0.0;
         double surface_y = 0.0;
         wlr_surface* surface = nullptr;
         Toplevel* pressed = self.toplevel_at(self.cursor_->x, self.cursor_->y,
             &surface, &surface_x, &surface_y);
+        wlr_keyboard* keyboard = wlr_seat_get_keyboard(self.seat_);
+        const bool alt = keyboard != nullptr &&
+            (wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_ALT) != 0;
+        if (alt && pressed != nullptr && event.button == BTN_LEFT) {
+            self.begin_interactive_move(*pressed, false);
+            return;
+        }
+        if (alt && pressed != nullptr && event.button == BTN_RIGHT) {
+            if (pressed->floating) {
+                const wlr_box& geometry = pressed->toplevel->base->geometry;
+                std::uint32_t edges = self.cursor_->y < pressed->layout_y + geometry.height / 2.0 ?
+                    WLR_EDGE_TOP : WLR_EDGE_BOTTOM;
+                edges |= self.cursor_->x < pressed->layout_x + geometry.width / 2.0 ?
+                    WLR_EDGE_LEFT : WLR_EDGE_RIGHT;
+                self.begin_interactive_resize(*pressed, edges, false);
+                return;
+            }
+            self.begin_interactive_stack_resize(*pressed);
+            if (self.cursor_mode_ != CursorMode::passthrough) {
+                return;
+            }
+        }
         if (pressed != nullptr || surface == nullptr) {
             self.focus_toplevel(pressed);
         }
     }
+    wlr_seat_pointer_notify_button(self.seat_, event.time_msec, event.button,
+        event.state);
 }
 
 void Server::cursor_axis(wl_listener* listener, void* data) {
@@ -1471,15 +1945,16 @@ void Server::toplevel_request_move(wl_listener* listener, void*) {
     Toplevel* container = wl_container_of(listener, container, request_move);
     auto& toplevel = *container;
     if (toplevel.toplevel->base->initialized) {
-        wlr_xdg_surface_schedule_configure(toplevel.toplevel->base);
+        toplevel.server.begin_interactive_move(toplevel);
     }
 }
 
-void Server::toplevel_request_resize(wl_listener* listener, void*) {
+void Server::toplevel_request_resize(wl_listener* listener, void* data) {
     Toplevel* container = wl_container_of(listener, container, request_resize);
     auto& toplevel = *container;
+    const auto& event = *static_cast<wlr_xdg_toplevel_resize_event*>(data);
     if (toplevel.toplevel->base->initialized) {
-        wlr_xdg_surface_schedule_configure(toplevel.toplevel->base);
+        toplevel.server.begin_interactive_resize(toplevel, event.edges);
     }
 }
 

@@ -80,8 +80,14 @@ Successful responses use `Content-Type: application/json`. HTTP errors include u
 | --- | --- | --- |
 | `GET /healthz` | 200 | None in normal operation |
 | `GET /v1/compositor/status` | 200 | 502 for IPC failure or compositor error |
+| `POST /v1/workspaces/switch` | 200 | 400 for invalid JSON/workspace; 502 for IPC failure |
+| `POST /v1/windows/workspace` | 200 | 400 for invalid JSON/workspace; 502 for IPC failure |
 | `POST /v1/windows/resize` | 200 | 400 for invalid JSON/dimensions; 502 for IPC failure |
+| `POST /v1/windows/resize-by` | 200 | 400 for invalid JSON/deltas; 502 for IPC failure |
+| `POST /v1/windows/float` | 200 | 502 for IPC failure or compositor error |
 | `POST /v1/windows/tile` | 200 | 502 for IPC failure or compositor error |
+| `POST /v1/windows/swap` | 200 | 400 for invalid JSON/direction; 502 for IPC failure |
+| `POST /v1/windows/stack/resize` | 200 | 400 for invalid JSON/direction; 502 for IPC failure |
 | `POST /v1/apps` | 202 | 400 for invalid JSON; 422 for launch/lookup failure |
 | `GET /v1/system` | 200 | 500 for metrics or hostname failure |
 | `POST /v1/power` | 202 | 400 for invalid JSON/action; 500 for `systemctl` failure |
@@ -109,16 +115,62 @@ Sends the native `status` IPC command.
 Response, HTTP 200:
 
 ```json
-{"status":"ok outputs=1 windows=2 focused=foot"}
+{"status":"ok outputs=1 windows=2 workspace=1 focused=foot"}
 ```
 
-The `status` string is the native compositor reply. It contains the connected output count, mapped window count, and focused window title. The title can be empty and embedded title newlines are replaced with spaces.
+The `status` string is the native compositor reply. It contains the connected output count, mapped window count across all workspaces, active workspace number, and focused window title. The title can be empty and embedded title newlines are replaced with spaces.
 
 ```sh
 curl -s http://127.0.0.1:8765/v1/compositor/status
 ```
 
 An unavailable socket, timeout, malformed reply, or native `error` reply produces HTTP 502.
+
+### `POST /v1/workspaces/switch`
+
+Switches the focused or pointer output to one of workspaces 1–9. Each output selects its workspace independently. Switching exits fullscreen on that output and focuses a visible window when one exists.
+
+Request:
+
+```json
+{"workspace":2}
+```
+
+Response, HTTP 200:
+
+```json
+{"status":"ok","workspace":2}
+```
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/v1/workspaces/switch \
+    -H 'Content-Type: application/json' -d '{"workspace":2}'
+```
+
+Invalid JSON or a workspace outside 1–9 produces HTTP 400. IPC failure produces HTTP 502.
+
+### `POST /v1/windows/workspace`
+
+Moves the focused window to workspace 1–9 without following it. Focus remains with a visible window on the source workspace, and the moved window retains its floating geometry and stack-height weight.
+
+Request:
+
+```json
+{"workspace":3}
+```
+
+Response, HTTP 200:
+
+```json
+{"status":"ok","workspace":3}
+```
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/v1/windows/workspace \
+    -H 'Content-Type: application/json' -d '{"workspace":3}'
+```
+
+Invalid JSON or a workspace outside 1–9 produces HTTP 400. IPC failure and a compositor response such as `no focused window` produce HTTP 502.
 
 ### `POST /v1/windows/resize`
 
@@ -146,6 +198,48 @@ curl -s -X POST http://127.0.0.1:8765/v1/windows/resize \
 
 Invalid JSON or dimensions produce HTTP 400. IPC failure and a compositor response such as `no focused window` produce HTTP 502.
 
+### `POST /v1/windows/resize-by`
+
+Floats the focused window if necessary, preserves its position, and adds signed deltas to its content dimensions. Results are clamped to 1–16384 pixels per dimension.
+
+Request:
+
+```json
+{"delta_width":50,"delta_height":-50}
+```
+
+Each delta must be from -16384 through 16384. Zero is accepted; omitted numeric fields decode as zero.
+
+Response, HTTP 200:
+
+```json
+{"status":"ok","delta_width":50,"delta_height":-50,"floating":true}
+```
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/v1/windows/resize-by \
+    -H 'Content-Type: application/json' \
+    -d '{"delta_width":50,"delta_height":-50}'
+```
+
+Invalid JSON or deltas produce HTTP 400. IPC failure and a compositor response such as `no focused window` produce HTTP 502.
+
+### `POST /v1/windows/float`
+
+Toggles floating for the focused window. Entering floating preserves its current content size and position; toggling a floating window returns it to tiling. No request body is needed.
+
+Response, HTTP 200:
+
+```json
+{"status":"ok"}
+```
+
+The response does not report the resulting mode because the native `float` command is a toggle. IPC failure produces HTTP 502.
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/v1/windows/float
+```
+
 ### `POST /v1/windows/tile`
 
 Returns the focused floating window to the master-and-stack layout. No request body is needed. If the focused window is already tiled, the native command has no effect and still succeeds.
@@ -161,6 +255,56 @@ curl -s -X POST http://127.0.0.1:8765/v1/windows/tile
 ```
 
 IPC failure produces HTTP 502.
+
+### `POST /v1/windows/swap`
+
+Swaps the focused tiled window with its adjacent tiled neighbor on the same output. This includes master/stack swaps and right-column swaps. The operation does not wrap at either boundary.
+
+Request:
+
+```json
+{"direction":"next"}
+```
+
+`direction` must be `next` or `previous`.
+
+Response, HTTP 200:
+
+```json
+{"status":"ok","direction":"next"}
+```
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/v1/windows/swap \
+    -H 'Content-Type: application/json' -d '{"direction":"next"}'
+```
+
+Invalid JSON or direction produces HTTP 400. IPC failure produces HTTP 502.
+
+### `POST /v1/windows/stack/resize`
+
+Changes the focused right-column window's relative height weight by 0.1. Other stack windows compensate, and weights are limited to 0.2–5.0. At least two stack windows are required; master and floating windows are unaffected.
+
+Request:
+
+```json
+{"direction":"increase"}
+```
+
+`direction` must be `increase` or `decrease`.
+
+Response, HTTP 200:
+
+```json
+{"status":"ok","direction":"increase"}
+```
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/v1/windows/stack/resize \
+    -H 'Content-Type: application/json' -d '{"direction":"increase"}'
+```
+
+Invalid JSON or direction produces HTTP 400. IPC failure produces HTTP 502.
 
 ### `POST /v1/apps`
 
@@ -284,7 +428,7 @@ type Server struct {
 func (s Server) Routes() http.Handler
 ```
 
-`Routes` creates a new `http.ServeMux` and registers all seven method-and-path routes. Handler methods are `compositorStatus`, `resizeWindow`, `tileWindow`, `launchApp`, `systemInfo`, and `powerAction`; they decode requests, invoke the corresponding service, and map errors to the statuses above.
+`Routes` creates a new `http.ServeMux` and registers all thirteen method-and-path routes. Handler methods are `compositorStatus`, `switchWorkspace`, `moveWindowToWorkspace`, `resizeWindow`, `resizeWindowBy`, `floatWindow`, `tileWindow`, `swapWindow`, `resizeStack`, `launchApp`, `systemInfo`, and `powerAction`; they decode requests, invoke the corresponding service, and map errors to the statuses above.
 
 Private helpers:
 
@@ -315,11 +459,17 @@ type Service struct {
 }
 
 func (s Service) ResizeFocused(ctx context.Context, width, height int) error
+func (s Service) ResizeFocusedBy(ctx context.Context, deltaWidth, deltaHeight int) error
+func (s Service) FloatFocused(ctx context.Context) error
 func (s Service) TileFocused(ctx context.Context) error
+func (s Service) SwapFocused(ctx context.Context, direction string) error
+func (s Service) ResizeStack(ctx context.Context, direction string) error
+func (s Service) SwitchWorkspace(ctx context.Context, workspace int) error
+func (s Service) MoveFocusedToWorkspace(ctx context.Context, workspace int) error
 func (s Service) Status(ctx context.Context) (string, error)
 ```
 
-`ResizeFocused` validates both dimensions before sending `resize WIDTH HEIGHT`. `TileFocused` sends `tile`. `Status` sends `status` and returns the native reply. All IPC errors are propagated.
+`ResizeFocused` validates both dimensions before sending `resize WIDTH HEIGHT`. `ResizeFocusedBy` validates signed deltas and sends `resize-by`. `FloatFocused` sends the `float` toggle, and `TileFocused` sends `tile`. `SwapFocused` validates `next`/`previous` and sends the corresponding swap command. `ResizeStack` validates `increase`/`decrease` and sends the corresponding stack-height command. `SwitchWorkspace` and `MoveFocusedToWorkspace` validate 1–9 and send their corresponding numbered commands. `Status` sends `status` and returns the native reply. All IPC errors are propagated.
 
 ### `internal/apps`
 

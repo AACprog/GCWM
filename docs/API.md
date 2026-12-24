@@ -6,7 +6,7 @@ All compositor entities are in `namespace gcwm`, except `main` and the file-loca
 
 ## Ownership and threading
 
-`Server` owns outputs, keyboards, toplevels, popups, and layer surfaces through `std::unique_ptr`. Object addresses remain stable when the owning vectors reorder or grow. Raw wlroots pointers are borrowed and remain valid for the corresponding wlroots lifetime. `focused_`, `focused_layer_`, and `fullscreen_` are non-owning pointers cleared on unmap or destruction as appropriate.
+`Server` owns outputs, keyboards, toplevels, popups, and layer surfaces through `std::unique_ptr`. Object addresses remain stable when the owning vectors reorder or grow. Raw wlroots pointers are borrowed and remain valid for the corresponding wlroots lifetime. `focused_`, `focused_layer_`, `fullscreen_`, and `grabbed_` are non-owning pointers cleared on unmap, output removal, grab completion, or destruction as appropriate.
 
 Wayland, wlroots, and IPC callbacks execute on the compositor's single Wayland event-loop thread. No entity is thread-safe for concurrent external access. IPC commands are serialized by that event loop.
 
@@ -24,13 +24,13 @@ Parses short and long options with `getopt_long`, rejects positional arguments a
 
 ### Configuration types
 
-`Color` stores straight floating-point `red`, `green`, `blue`, and `alpha` channels accepted by wlroots scene rectangles. `Hotkey` stores a `modifiers` bitmask and an xkbcommon `symbol`. `Hotkeys` contains `terminal`, `launcher`, `close`, `quit`, `focus_next`, `focus_previous`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `master_decrease`, `master_increase`, `promote`, and `fullscreen` bindings.
+`workspace_count` is the global numbered-workspace limit, `9`. `Color` stores straight floating-point `red`, `green`, `blue`, and `alpha` channels accepted by wlroots scene rectangles. `Hotkey` stores a `modifiers` bitmask and an xkbcommon `symbol`. `Hotkeys` contains `terminal`, `launcher`, `close`, `quit`, `focus_next`, `focus_previous`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `master_decrease`, `master_increase`, `swap_previous`, `swap_next`, `height_decrease`, `height_increase`, `width_decrease`, `width_increase`, `promote`, `floating`, and `fullscreen` bindings. Its `workspaces` and `move_to_workspace` arrays each contain nine numbered bindings.
 
 `Config` contains the `terminal`, `launcher`, and `status_bar` shell commands, `background`, `accent`, and `inactive_border` colors, integer `gaps` and `border_width`, floating-point `master_ratio`, and the `hotkeys` group.
 
 #### `Config::Config()`
 
-Installs the built-in `foot` terminal, `fuzzel` launcher, `waybar` status bar, palette, eight-pixel gaps, two-pixel borders, master ratio `0.55`, and the default keybindings documented in the README, including Alt+Ctrl+Return for the launcher.
+Installs the built-in `foot` terminal, `fuzzel` launcher, `waybar` status bar, palette, eight-pixel gaps, two-pixel borders, master ratio `0.55`, and the default keybindings documented in the README, including Alt+Ctrl+Return for the launcher, Alt+1–9 for workspace switching, and Alt+Shift+1–9 for moving windows.
 
 ### `std::filesystem::path default_config_path()`
 
@@ -97,6 +97,12 @@ Sends one command from a close-on-exec Unix datagram socket. Uses Linux's abbrev
 | --- | --- |
 | `constexpr double minimum_master_ratio = 0.2` | Smallest permitted master-area fraction. |
 | `constexpr double maximum_master_ratio = 0.8` | Largest permitted master-area fraction. |
+| `constexpr double minimum_stack_weight = 0.2` | Smallest relative height weight for a stack window. |
+| `constexpr double maximum_stack_weight = 5.0` | Largest relative height weight for a stack window. |
+| `constexpr double stack_resize_step = 0.1` | Weight change made by one stack-height command or keypress. |
+| `constexpr int floating_resize_step = 50` | Content-pixel change made by one relative-resize keypress. |
+| `constexpr int minimum_window_size = 1` | Smallest accepted floating or interactive content dimension. |
+| `constexpr int maximum_window_size = 16384` | Largest accepted floating, interactive, or relative-resize content dimension and delta magnitude. |
 
 ### `struct Output`
 
@@ -111,6 +117,7 @@ Associates a wlroots output with its scene objects, input-event listeners, and p
 | `wlr_scene_output* scene_output` | Scene viewport used for frame rendering. |
 | `wlr_scene_rect* background` | Owned scene rectangle sized and positioned with the output. |
 | `double master_ratio` | Master width fraction for this output, initialized from `Config`. |
+| `int workspace` | Independently selected visible workspace, numbered 1–9 and initially `1`. |
 | `wl_listener frame` | Registration for frame-ready events. |
 | `wl_listener request_state` | Registration for backend output-state requests. |
 | `wl_listener destroy` | Registration for output destruction. |
@@ -158,10 +165,14 @@ Tracks an xdg-toplevel through creation, mapping, tiling, fullscreen, unmapping,
 | `wlr_xdg_toplevel_decoration_v1* decoration` | Borrowed decoration object, or `nullptr`; cleared by its destroy listener. |
 | `wlr_scene_tree* scene_tree` | Scene subtree containing the window and its descendants. |
 | `Output* output` | Non-owning assigned output, or `nullptr` before mapping or without outputs. |
+| `int workspace` | Persistent numbered workspace; `0` before initial assignment, then 1–9. |
 | `bool mapped` | Whether the client has a visible mapped buffer. |
 | `bool fullscreen` | Whether GCWM has placed this window in fullscreen state. |
 | `bool floating` | Whether this window uses explicit sizing instead of tiling. |
-| `int floating_width`, `int floating_height` | Requested floating dimensions. |
+| `int floating_width`, `int floating_height` | Requested floating content dimensions. |
+| `int floating_x`, `int floating_y` | Persistent output-layout coordinates of floating content. |
+| `bool floating_positioned` | Whether floating coordinates are fixed; explicit absolute resizing clears this to request one centered placement. |
+| `double stack_weight` | Relative height weight used while this window belongs to a right-column stack; initially `1.0`. |
 | `int layout_x`, `int layout_y` | Intended output-layout coordinates of the xdg content geometry. |
 | `bool positioned` | Whether the layout coordinates have been assigned. |
 | `std::array<wlr_scene_rect*, 4> borders` | Top, bottom, left, and right decoration rectangles owned by the scene subtree. |
@@ -233,7 +244,7 @@ Disconnects all four listeners. Scene and wlroots object destruction remains wit
 
 ### `class Server`
 
-Central compositor object. It creates Wayland globals and wlroots resources, owns all managed entities, dispatches events, implements focus and fullscreen, computes master-and-stack layouts, launches processes, and executes IPC commands.
+Central compositor object. It creates Wayland globals and wlroots resources, owns all managed entities, dispatches events, implements per-output workspaces, focus, fullscreen, and interactive floating grabs, computes weighted master-and-stack layouts, launches processes, and executes IPC commands.
 
 #### Public functions
 
@@ -267,13 +278,13 @@ Overrides the configured terminal command when `terminal` is nonempty. Empty inp
 
 ##### `std::string execute_command(std::string_view command)`
 
-Trims leading horizontal whitespace and trailing horizontal whitespace, carriage returns, and newlines. Executes one of the documented IPC commands and returns an `ok` or `error` response. `status` reports outputs, mapped windows, and the focused title with embedded newlines replaced by spaces. `resize WIDTH HEIGHT` validates dimensions and floats the focused window; `tile` returns it to tiling; `launcher` starts the configured launcher. Directional `focus-*` commands use the same spatial selection as arrow-key bindings. `help` returns all supported command names. `quit` terminates the event loop.
+Trims leading horizontal whitespace and trailing horizontal whitespace, carriage returns, and newlines. Executes one of the documented IPC commands and returns an `ok` or `error` response. `status` reports outputs, mapped windows across all workspaces, active workspace, and the focused title with embedded newlines replaced by spaces. `workspace NUMBER` and `move-to-workspace NUMBER` validate 1–9 and switch the selected output or move focus without following it. `resize WIDTH HEIGHT` validates dimensions, floats, and centers the focused window; `resize-by DELTA_WIDTH DELTA_HEIGHT` validates signed deltas and applies a clamped relative floating resize. `float` toggles floating, while `tile` forces tiling. `swap-next`/`swap-prev` reorder adjacent tiled windows, and `stack-increase`/`stack-decrease` adjust a focused stack window's weight. `launcher` starts the configured launcher. Directional `focus-*` commands use the same spatial selection as arrow-key bindings. `help` returns all supported command names, including `help` itself. `quit` terminates the event loop.
 
 #### Private lifecycle and listener functions
 
 ##### `void shutdown()`
 
-Stops IPC, disconnects global listeners, destroys Wayland clients, clears managed toplevel, popup, and layer-surface objects, destroys the scene root, and releases cursor, allocator, renderer, backend, and display resources. Null checks and idempotent listener removal allow normal and partial-initialization cleanup.
+Ends any pointer grab, stops IPC, disconnects global listeners, destroys Wayland clients, clears managed toplevel, popup, and layer-surface objects, destroys the scene root, and releases cursor, allocator, renderer, backend, and display resources. Null checks and idempotent listener removal allow normal and partial-initialization cleanup.
 
 ##### `void add_listener(wl_listener& listener, wl_signal& signal, wl_notify_func_t callback)`
 
@@ -291,7 +302,7 @@ Initializes rendering, enables the output at its preferred mode when available, 
 
 ##### `void on_output_destroy(Output& output)`
 
-Finds the wrapper, selects a remaining output as replacement, reassigns affected windows and layer surfaces, destroys orphaned layer surfaces when no output remains, erases the wrapper, and retiles. It focuses a remaining mapped window if no focus remains.
+Finds the wrapper, selects a remaining output as replacement, exits fullscreen on the removed output, and reassigns affected windows while preserving their workspaces. Ends a grab involving a reassigned window, clears focus if the focused window's workspace is inactive on the replacement, destroys orphaned layer surfaces when no output remains, erases the wrapper, and retiles. It focuses a remaining visible window if no focus remains.
 
 ##### `void refresh_output(Output& output)`
 
@@ -311,11 +322,11 @@ Always advertises pointer capability and advertises keyboard capability only whi
 
 ##### `bool handle_keybinding(Keyboard& keyboard, xkb_keysym_t symbol, std::uint32_t modifiers)`
 
-Masks lock modifiers, normalizes keysym case so shifted letter bindings match, compares the resulting modifiers and keysym against configured bindings, and dispatches terminal or application-launcher launch, sequential or directional focus movement, master resizing, promotion, fullscreen, close, or exit. Returns `true` when the key must be consumed and `false` when it should be forwarded to the client.
+Masks lock modifiers, normalizes keysym case so shifted letter bindings match, compares the resulting modifiers and keysym against configured bindings, and dispatches process launch, focus movement, workspace switching or focused-window transfer, master resizing, adjacent swaps, contextual stack/floating height resizing, floating width resizing, floating toggle, promotion, fullscreen, close, or exit. Returns `true` when the key must be consumed and `false` when it should be forwarded to the client.
 
 ##### `void process_cursor_motion(std::uint32_t time_msec)`
 
-Finds the surface under the layout-space cursor, restores the default cursor over empty space, and emits pointer enter/motion or clears pointer focus. `time_msec` is forwarded to Wayland clients.
+During an interactive grab, applies cursor motion to the grabbed floating window without sending ordinary pointer motion. Otherwise finds the surface under the layout-space cursor, restores the default cursor over empty space, and emits pointer enter/motion or clears pointer focus. `time_msec` is forwarded to Wayland clients in passthrough mode.
 
 ##### `Toplevel* toplevel_at(double layout_x, double layout_y, wlr_surface** surface, double* surface_x, double* surface_y)`
 
@@ -333,15 +344,15 @@ Requests `WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE` when a decoration obj
 
 ##### `void on_toplevel_map(Toplevel& toplevel)`
 
-Marks the window mapped, assigns the output under the cursor, focuses it when no fullscreen window is active, and retiles all outputs.
+Marks the window mapped, assigns the output under the cursor, initializes an unassigned workspace from that output's active workspace, focuses visible windows when no fullscreen window is active, and retiles all outputs. A previously assigned workspace survives remapping.
 
 ##### `void on_toplevel_unmap(Toplevel& toplevel)`
 
-Marks and hides the window, clears fullscreen state, transfers or clears keyboard focus, and retiles all outputs.
+Ends its active pointer grab, marks and hides the window, clears fullscreen state, transfers or clears keyboard focus, and retiles all outputs.
 
 ##### `void on_toplevel_destroy(Toplevel& toplevel)`
 
-Clears fullscreen/focus references, erases the wrapper, chooses another window on its output when necessary, and retiles all outputs.
+Ends its active pointer grab, clears fullscreen/focus references, erases the wrapper, chooses another window on its output when necessary, and retiles all outputs.
 
 ##### `void on_new_popup(wlr_xdg_popup& popup)`
 
@@ -369,6 +380,8 @@ Clears exclusive layer focus, restores toplevel keyboard focus when necessary, e
 
 #### Private focus and layout functions
 
+`FocusDirection` selects `left`, `right`, `up`, or `down` spatial focus. `CursorMode` selects `passthrough`, floating `move`, floating `resize`, or right-column `stack_resize` pointer behavior.
+
 ##### `Output* output_at_cursor()`
 
 Returns the managed output containing the cursor in layout coordinates. Falls back to the first output, then `nullptr` when no outputs exist.
@@ -379,11 +392,11 @@ Returns the focused window's output when available, otherwise `output_at_cursor(
 
 ##### `std::vector<Toplevel*> mapped_windows(Output* output) const`
 
-Returns non-owning pointers to mapped windows assigned to `output`, preserving `toplevels_` order and therefore master/stack order.
+Returns non-owning pointers to mapped windows assigned to `output` and its active workspace, preserving `toplevels_` order and therefore master/stack order. A null output returns an empty vector.
 
 ##### `void focus_toplevel(Toplevel* toplevel)`
 
-Releases exclusive layer-surface keyboard focus when needed, deactivates the previous window, updates `focused_`, refreshes old and new border colors, raises and activates the new mapped window, and sends keyboard enter with the active keymap. A null argument clears keyboard focus. Unmapped targets and redundant focus changes are ignored.
+Releases exclusive layer-surface keyboard focus when needed, deactivates the previous window, updates `focused_`, refreshes old and new border colors, raises and activates the new mapped window, and sends keyboard enter with the active keymap. A null argument clears keyboard focus. Unmapped, unassigned, inactive-workspace targets and redundant focus changes are ignored.
 
 ##### `void focus_next(int direction)`
 
@@ -391,31 +404,79 @@ Cycles focus within the focused or pointer output using `direction` (`1` or `-1`
 
 ##### `void focus_direction(FocusDirection direction)`
 
-Selects the nearest mapped window whose center lies in the requested direction from the focused window. Distance strongly favors alignment on the cross axis. Candidates span master/stack, floating, and adjacent-output windows. With no current focus, selects the first window on the preferred output; with no candidate or an active fullscreen window, leaves focus unchanged.
+Selects the nearest visible mapped window whose center lies in the requested direction from the focused window. Distance strongly favors alignment on the cross axis. Candidates include only each output's active workspace and span master/stack, floating, and adjacent-output windows. With no current focus, selects the first window on the preferred output; with no candidate or an active fullscreen window, leaves focus unchanged.
 
 ##### `void close_focused()`
 
 Sends the xdg-toplevel close request to the focused window when one exists.
 
+##### `void switch_workspace(int workspace)`
+
+Selects a different valid workspace on the focused or pointer output. Ends pointer grabs, exits that output's fullscreen window, recomputes all output visibility and layouts, refreshes pointer focus, and focuses the first visible window or clears keyboard focus. Null outputs, invalid numbers, and the already-active workspace cause no change.
+
+##### `void move_focused_to_workspace(int workspace)`
+
+Moves the focused window to a different valid workspace without switching to it. Ends pointer grabs, exits its fullscreen state, clears and deactivates its keyboard focus before hiding it, recomputes layouts, refreshes pointer focus, and focuses the first remaining visible window on the source output. Invalid or missing focus and same-workspace moves cause no change.
+
 ##### `void promote_focused()`
 
 Swaps the focused window and current master in the ownership/order vector, then recomputes their output. Does nothing for absent or floating focus, a single window, or an existing master.
+
+##### `void swap_focused(int direction)`
+
+Finds the focused window among mapped, non-floating windows on its output and swaps its ownership-vector position with the adjacent window in `direction`. Positive and negative directions select the next and previous entry. Absent/floating focus, fullscreen, zero direction, and either boundary cause no change; successful swaps rearrange the output without moving focus.
 
 ##### `void adjust_master(double delta)`
 
 Adds `delta` to the current output's master ratio, clamps it to `[0.2, 0.8]`, and retiles that output.
 
+##### `void adjust_stack(double delta)`
+
+Adjusts the focused non-floating right-column window's `stack_weight`, clamped to `[0.2, 5.0]`, and rearranges its output. It does nothing for master, floating, absent, or fullscreen focus, or when fewer than two stack windows are present.
+
 ##### `void set_fullscreen(Toplevel& toplevel, bool enabled)`
 
-Enables or disables fullscreen for a mapped window, updates the client protocol state, and retiles. Enabling one window disables any previous fullscreen window and focuses the new one.
+Enables or disables fullscreen for a mapped window, updates the client protocol state, and retiles. Enabling requires an output-assigned window on that output's active workspace, disables any previous fullscreen window, and focuses the new one. Disabling remains valid during workspace and output transitions.
+
+##### `void make_floating(Toplevel& toplevel, bool centered)`
+
+Prepares a mapped, output-assigned window for floating. Entering floating captures committed content dimensions and current layout coordinates, clears xdg tiled edges, and focuses the window. Existing floating geometry is retained. `centered` clears `floating_positioned` so the next arrangement centers the decorated bounds once. Floating a fullscreen window first disables fullscreen.
+
+##### `void toggle_floating()`
+
+Returns focused floating focus through `tile_focused`, or enters floating at the current size and position and recomputes all layouts. Missing, unmapped, or unassigned focus has no effect.
 
 ##### `void resize_focused(int width, int height)`
 
-Marks a mapped, output-assigned focused window floating, stores its requested dimensions, and recomputes all layouts.
+Floats and centers the focused window, stores its absolute requested content dimensions, and recomputes all layouts.
+
+##### `void resize_focused_by(int delta_width, int delta_height)`
+
+Floats the focused window without recentering it, adds signed deltas to its content dimensions, clamps each result to `[1, 16384]`, and recomputes all layouts.
 
 ##### `void tile_focused()`
 
-Clears floating state on the focused window and recomputes all layouts.
+Clears focused floating state, ends its active grab if any, restores all xdg tiled edges, and recomputes all layouts.
+
+##### `void begin_interactive_move(Toplevel& toplevel, bool client_request = true)`
+
+Floats and focuses an eligible visible, non-fullscreen window, captures its position, size, and pointer coordinates, enters `CursorMode::move`, selects the move cursor, and recomputes layouts. `client_request` records whether the originating xdg-shell client received the initiating button press and therefore needs its release event.
+
+##### `void begin_interactive_resize(Toplevel& toplevel, std::uint32_t edges, bool client_request = true)`
+
+Floats and focuses an eligible visible, non-fullscreen window, captures pointer and window geometry plus the requested `wlr_edges` bitmask, enters `CursorMode::resize`, selects the matching directional or corner resize cursor, and recomputes layouts. `client_request` controls release-event forwarding.
+
+##### `void begin_interactive_stack_resize(Toplevel& toplevel)`
+
+Starts a non-client vertical grab for an eligible right-column window when at least two stack windows exist. Captures the window's initial weight, total stack weight, current combined stack cell height, and pointer position; focuses the window and selects a vertical resize cursor. Master, floating, fullscreen, and invalid targets do nothing.
+
+##### `void process_interactive_motion()`
+
+Moves the grabbed window by pointer displacement, resizes a floating window according to grabbed edges, or adjusts a stack window's weight by vertical displacement scaled by the grab's total weight and available stack cell height. Left/top floating resizing also moves content so the opposite edge remains anchored. Floating results and stack weights are clamped to their supported ranges and arranged on the grabbed window's output. Invalid grab state ends the grab.
+
+##### `void end_interactive()`
+
+Restores passthrough mode, clears the borrowed grabbed pointer, client-request flag, resize edges, and captured stack-resize state, and restores the default cursor when cursor resources exist. Safe during partial initialization and repeated cleanup.
 
 ##### `void position_toplevel(Toplevel& toplevel, int x, int y)`
 
@@ -431,11 +492,11 @@ Arranges initialized layer surfaces in background, bottom, top, and overlay orde
 
 ##### `void arrange_output(Output& output)`
 
-Computes the usable output area through `arrange_layers`, then computes and applies scene positions and xdg configure sizes through a local `configure` helper. The helper sends the new size before storing the content position; for bordered tiles, it subtracts twice the configured border width from each dimension and offsets content by the border thickness so the complete decoration fits inside its assigned cell. A fullscreen window fills the full output without borders and hides its peers and non-overlay layer surfaces. Floating windows retain their explicit content dimensions and are centered including their borders. One tiled window fills the gapped output. Multiple tiled windows use a ratio-sized master on the left and an evenly divided vertical stack on the right, with positive minimum dimensions and account taken of xdg window geometry offsets.
+Computes the usable output area through `arrange_layers`, then computes and applies scene positions and xdg configure sizes for active-workspace windows through a local `configure` helper. The helper sends the new size before storing the content position; for bordered tiles, it subtracts twice the configured border width from each dimension and offsets content by the border thickness so the complete decoration fits inside its assigned cell. A fullscreen window fills the full output without borders and hides its peers and non-overlay layer surfaces. Floating windows retain explicit content dimensions and persistent positions; an unpositioned floating window is centered including borders once. One tiled window fills the gapped output. Multiple tiled windows use a ratio-sized master on the left and a weighted vertical stack on the right. Stack gaps are excluded before proportional distribution, each window retains at least one cell pixel, and the final window receives the remainder. xdg window geometry offsets are not applied twice.
 
 ##### `void arrange_all()`
 
-Refreshes and arranges every output, then hides mapped windows that have no assigned output.
+Refreshes and arranges every output's active workspace, then hides mapped windows that have no assigned output or belong to an inactive workspace.
 
 ##### `void spawn(std::string_view command)`
 
@@ -453,11 +514,11 @@ Each callback has the signature `void(wl_listener*, void*)`, recovers its contai
 | `output_destroy` | Output `destroy`; calls `on_output_destroy`. |
 | `server_new_input` | Backend `new_input`; calls `on_new_input`. |
 | `keyboard_modifiers` | Keyboard `modifiers`; makes the device active and forwards modifier state to the seat. |
-| `keyboard_key` | Keyboard `key`; translates keycodes to keysyms, consumes configured bindings on key press, and forwards all other key events. |
+| `keyboard_key` | Keyboard `key`; translates keycodes to keysyms, consumes configured bindings on key press, and forwards other key events. When Shift produces no binding match, it retries the active layout's unshifted level so bindings such as Alt+Shift+1 work when the shifted symbol is `!`. |
 | `keyboard_destroy` | Device `destroy`; erases the keyboard wrapper and updates seat capabilities. |
 | `cursor_motion` | Relative pointer motion; moves the cursor and performs hit-testing/focus notification. |
 | `cursor_motion_absolute` | Absolute pointer motion; warps to normalized coordinates and performs hit-testing/focus notification. |
-| `cursor_button` | Pointer button; forwards the event and focuses a pressed toplevel or empty space without clearing launcher focus when a layer surface is pressed. |
+| `cursor_button` | Pointer button; ends an active grab on release and forwards that release only for client-requested grabs. Alt+Left consumes the press and starts floating movement. Alt+Right consumes the press and starts corner-based floating resize or vertical stack resize. Ordinary presses focus a toplevel or empty space without clearing launcher focus when a layer surface is pressed, then forward the button event. |
 | `cursor_axis` | Pointer axis; forwards orientation, delta, discrete delta, source, and relative direction. |
 | `cursor_frame` | Pointer frame; forwards pointer event grouping to the seat. |
 | `seat_request_cursor` | Seat cursor request; accepts a client cursor only from the pointer-focused client. |
@@ -471,8 +532,8 @@ Each callback has the signature `void(wl_listener*, void*)`, recovers its contai
 | `toplevel_destroy` | Toplevel `destroy`; calls `on_toplevel_destroy`. |
 | `toplevel_decoration_request_mode` | Decoration `request_mode`; calls `set_server_decoration` to enforce server-side mode after initialization. |
 | `toplevel_decoration_destroy` | Decoration `destroy`; removes both decoration listeners and clears the borrowed pointer. |
-| `toplevel_request_move` | Move request; acknowledges initialized surfaces with a configure while retaining tiling. |
-| `toplevel_request_resize` | Resize request; acknowledges initialized surfaces with a configure while retaining tiling. |
+| `toplevel_request_move` | Move request; starts pointer-driven floating movement for an initialized surface. |
+| `toplevel_request_resize` | Resize request; reads the event's edge mask and starts pointer-driven floating resizing for an initialized surface. |
 | `toplevel_request_maximize` | Maximize request; sends the non-maximized configure state for initialized surfaces. |
 | `toplevel_request_fullscreen` | Fullscreen request; applies `requested.fullscreen` for initialized surfaces. |
 | `toplevel_request_minimize` | Minimize request; acknowledges initialized surfaces without changing tiling. |
@@ -515,6 +576,16 @@ Each callback has the signature `void(wl_listener*, void*)`, recovers its contai
 | `Toplevel* focused_` | Non-owning currently focused window, or `nullptr`. |
 | `LayerSurface* focused_layer_` | Non-owning layer surface holding exclusive keyboard focus, or `nullptr`. |
 | `Toplevel* fullscreen_` | Non-owning active fullscreen window, or `nullptr`. |
+| `CursorMode cursor_mode_` | Ordinary pointer passthrough, interactive move, or interactive resize state. |
+| `Toplevel* grabbed_` | Non-owning window receiving interactive pointer motion, or `nullptr`. |
+| `std::uint32_t resize_edges_` | Active `wlr_edges` bitmask for interactive resizing. |
+| `bool grab_from_client_` | Whether the client received the initiating press and must receive the grab-ending release. |
+| `double grab_stack_weight_` | Focused stack window's weight captured at the start of a vertical stack grab. |
+| `double grab_stack_total_weight_` | Total right-column weight captured for pointer-to-weight scaling. |
+| `int grab_stack_available_height_` | Combined current stack cell height used for pointer-to-weight scaling. |
+| `double grab_cursor_x_`, `double grab_cursor_y_` | Pointer coordinates captured when the grab began. |
+| `int grab_x_`, `int grab_y_` | Floating content coordinates captured when the grab began. |
+| `int grab_width_`, `int grab_height_` | Floating content dimensions captured when the grab began. |
 | `Config config_` | Terminal, launcher, status bar, palette, dimensions, layout ratio, and hotkey configuration. |
 | `IpcServer ipc_` | Owned local command server. |
 | `wl_listener new_output_` | Backend output-discovery registration. |
@@ -550,14 +621,14 @@ Resolves the default listener from `GCWM_SERVICE_ADDR`, falling back to `127.0.0
 
 | Field | Type and purpose |
 | --- | --- |
-| `Windows` | `windows.Service` used for compositor status, resize, and tile handlers. |
+| `Windows` | `windows.Service` used for compositor status, workspace switching/transfer, absolute/relative resize, float/tile, swap, and stack-resize handlers. |
 | `Apps` | `apps.Service` used for direct executable launch. |
 | `System` | `sysinfo.Service` used for host metrics. |
 | `Power` | `power.Service` used for allowlisted `systemctl` actions. |
 
 #### `func (Server) Routes() http.Handler`
 
-Creates an `http.ServeMux` and registers `GET /healthz`, `GET /v1/compositor/status`, `POST /v1/windows/resize`, `POST /v1/windows/tile`, `POST /v1/apps`, `GET /v1/system`, and `POST /v1/power`. Health is handled by a closure that returns `{"status":"ok"}` without checking external services.
+Creates an `http.ServeMux` and registers `GET /healthz`, `GET /v1/compositor/status`, `POST /v1/workspaces/switch`, `POST /v1/windows/workspace`, `POST /v1/windows/resize`, `POST /v1/windows/resize-by`, `POST /v1/windows/float`, `POST /v1/windows/tile`, `POST /v1/windows/swap`, `POST /v1/windows/stack/resize`, `POST /v1/apps`, `GET /v1/system`, and `POST /v1/power`. Health is handled by a closure that returns `{"status":"ok"}` without checking external services.
 
 #### Handler methods
 
@@ -566,8 +637,14 @@ All handlers have the Go HTTP handler signature `func(http.ResponseWriter, *http
 | Method | Behavior and error mapping |
 | --- | --- |
 | `compositorStatus` | Calls `Windows.Status`; returns the native status string in a JSON object, or 502 on IPC failure. |
+| `switchWorkspace` | Decodes and validates `workspace` as 1–9, calls `SwitchWorkspace`, and returns the selected number; malformed input is 400 and IPC failure is 502. |
+| `moveWindowToWorkspace` | Decodes and validates `workspace` as 1–9, calls `MoveFocusedToWorkspace`, and returns the destination number; malformed input is 400 and IPC failure is 502. |
 | `resizeWindow` | Decodes integer `width` and `height`, enforces 1–16384, calls `ResizeFocused`, and returns the dimensions and `floating:true`; malformed input is 400 and IPC failure is 502. |
+| `resizeWindowBy` | Decodes signed `delta_width` and `delta_height`, enforces -16384–16384, calls `ResizeFocusedBy`, and returns both deltas and `floating:true`; malformed input is 400 and IPC failure is 502. |
+| `floatWindow` | Calls `FloatFocused` to toggle floating and returns `status:ok`, or 502 on IPC failure. The response does not infer the resulting mode. |
 | `tileWindow` | Calls `TileFocused` and returns `floating:false`, or 502 on IPC failure. |
+| `swapWindow` | Decodes and validates `direction` as `next` or `previous`, calls `SwapFocused`, and returns the direction; malformed input is 400 and IPC failure is 502. |
+| `resizeStack` | Decodes and validates `direction` as `increase` or `decrease`, calls `ResizeStack`, and returns the direction; malformed input is 400 and IPC failure is 502. |
 | `launchApp` | Decodes `command` and optional `args`, calls `Apps.Launch`, and returns its `Result` with 202; malformed input is 400 and lookup/start failure is 422. |
 | `systemInfo` | Calls `System.Collect` with the request context and returns its snapshot, or 500 on collection failure. |
 | `powerAction` | Decodes and allowlists `action`, calls `Power.Execute`, and returns 202 when successful; malformed input/action is 400 and execution failure is 500. |
@@ -612,9 +689,33 @@ Returns `SocketPath` when nonempty, then `GCWM_SOCKET`, otherwise `$XDG_RUNTIME_
 
 Validates that width and height are each 1–16384 and sends `resize WIDTH HEIGHT`. Returns validation or IPC errors.
 
+#### `func (Service) ResizeFocusedBy(context.Context, int, int) error`
+
+Validates that both signed deltas are from -16384 through 16384 and sends `resize-by DELTA_WIDTH DELTA_HEIGHT`. The compositor floats the window if necessary and clamps resulting dimensions.
+
+#### `func (Service) FloatFocused(context.Context) error`
+
+Sends `float` to toggle focused-window floating and returns any IPC error.
+
 #### `func (Service) TileFocused(context.Context) error`
 
 Sends `tile` and returns any IPC error.
+
+#### `func (Service) SwapFocused(context.Context, string) error`
+
+Validates `next` or `previous` and sends `swap-next` or `swap-prev`, respectively.
+
+#### `func (Service) ResizeStack(context.Context, string) error`
+
+Validates `increase` or `decrease` and sends `stack-increase` or `stack-decrease`, respectively.
+
+#### `func (Service) SwitchWorkspace(context.Context, int) error`
+
+Validates a workspace number from 1 through 9 and sends `workspace NUMBER`.
+
+#### `func (Service) MoveFocusedToWorkspace(context.Context, int) error`
+
+Validates a workspace number from 1 through 9 and sends `move-to-workspace NUMBER`.
 
 #### `func (Service) Status(context.Context) (string, error)`
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -7,6 +8,8 @@
 #include <xkbcommon/xkbcommon.h>
 
 namespace gcwm {
+
+constexpr int workspace_count = 9;
 
 struct Color {
     float red = 0.0F;
@@ -33,8 +36,17 @@ struct Hotkeys {
     Hotkey focus_down;
     Hotkey master_decrease;
     Hotkey master_increase;
+    Hotkey swap_previous;
+    Hotkey swap_next;
+    Hotkey height_decrease;
+    Hotkey height_increase;
+    Hotkey width_decrease;
+    Hotkey width_increase;
     Hotkey promote;
+    Hotkey floating;
     Hotkey fullscreen;
+    std::array<Hotkey, workspace_count> workspaces;
+    std::array<Hotkey, workspace_count> move_to_workspace;
 };
 
 struct Config {

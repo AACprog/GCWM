@@ -54,6 +54,7 @@ struct Output {
     wlr_scene_output* scene_output = nullptr;
     wlr_scene_rect* background = nullptr;
     double master_ratio = 0.55;
+    int workspace = 1;
     wl_listener frame = {};
     wl_listener request_state = {};
     wl_listener destroy = {};
@@ -79,11 +80,16 @@ struct Toplevel {
     wlr_xdg_toplevel_decoration_v1* decoration = nullptr;
     wlr_scene_tree* scene_tree = nullptr;
     Output* output = nullptr;
+    int workspace = 0;
     bool mapped = false;
     bool fullscreen = false;
     bool floating = false;
     int floating_width = 1;
     int floating_height = 1;
+    int floating_x = 0;
+    int floating_y = 0;
+    bool floating_positioned = false;
+    double stack_weight = 1.0;
     int layout_x = 0;
     int layout_y = 0;
     bool positioned = false;
@@ -152,6 +158,13 @@ private:
         down,
     };
 
+    enum class CursorMode {
+        passthrough,
+        move,
+        resize,
+        stack_resize,
+    };
+
     void shutdown();
     void add_listener(wl_listener& listener, wl_signal& signal,
         wl_notify_func_t callback);
@@ -188,11 +201,24 @@ private:
     void focus_next(int direction);
     void focus_direction(FocusDirection direction);
     void close_focused();
+    void switch_workspace(int workspace);
+    void move_focused_to_workspace(int workspace);
     void promote_focused();
+    void swap_focused(int direction);
     void adjust_master(double delta);
+    void adjust_stack(double delta);
     void set_fullscreen(Toplevel& toplevel, bool enabled);
+    void make_floating(Toplevel& toplevel, bool centered);
+    void toggle_floating();
     void resize_focused(int width, int height);
+    void resize_focused_by(int delta_width, int delta_height);
     void tile_focused();
+    void begin_interactive_move(Toplevel& toplevel, bool client_request = true);
+    void begin_interactive_resize(Toplevel& toplevel, std::uint32_t edges,
+        bool client_request = true);
+    void begin_interactive_stack_resize(Toplevel& toplevel);
+    void process_interactive_motion();
+    void end_interactive();
     void position_toplevel(Toplevel& toplevel, int x, int y);
     void update_decoration(Toplevel& toplevel);
     wlr_box arrange_layers(Output& output, const wlr_box& full_area);
@@ -266,6 +292,19 @@ private:
     Toplevel* focused_ = nullptr;
     LayerSurface* focused_layer_ = nullptr;
     Toplevel* fullscreen_ = nullptr;
+    CursorMode cursor_mode_ = CursorMode::passthrough;
+    Toplevel* grabbed_ = nullptr;
+    std::uint32_t resize_edges_ = 0;
+    bool grab_from_client_ = false;
+    double grab_stack_weight_ = 0.0;
+    double grab_stack_total_weight_ = 0.0;
+    int grab_stack_available_height_ = 0;
+    double grab_cursor_x_ = 0.0;
+    double grab_cursor_y_ = 0.0;
+    int grab_x_ = 0;
+    int grab_y_ = 0;
+    int grab_width_ = 0;
+    int grab_height_ = 0;
     Config config_;
     IpcServer ipc_;
 
